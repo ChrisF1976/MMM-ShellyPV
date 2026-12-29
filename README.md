@@ -1,8 +1,12 @@
+## 29.12.2026 - Shelly Cloud API v2
+
+The module now uses the Shelly Cloud Control API v2, because Shelly has deprecated v1 and will remove it. Up to 10 devices are fetched with a single request, so updates are much faster. No changes to your `config.js` are needed, and `axios` is no longer required.
+
+If you get `HTTP error 401 ... invalid_auth_key`: the auth key changes whenever you change your Shelly password. Get the new one in the app: "settings > user settings > auth. cloud Key > get key".
+
 ## 21.11.2025 - Improved Stability and Reliability
 
 This update fixes critical rate-limiting issues with the Shelly Cloud API and ensures module stability when using multiple Shelly devices.
-
-Important note: Since devices are now queried sequentially (one after another), the complete fetch process may take some time with multiple devices. Please be patient - the data will be updated reliably, albeit with a slight delay compared to the previous parallel query approach.
 
 # MMM-ShellyPV
 
@@ -48,8 +52,6 @@ In your terminal, go to your [MagicMirror²][mm] Module folder and clone MMM-She
 ```bash
 cd ~/MagicMirror/modules
 git clone https://github.com/ChrisF1976/MMM-ShellyPV.git
-cd MMM-ShellyPV
-npm install
 ```
 
 ### Update
@@ -57,7 +59,6 @@ npm install
 ```bash
 cd ~/MagicMirror/modules/MMM-ShellyPV
 git pull
-npm install
 ```
 
 ## Using the module

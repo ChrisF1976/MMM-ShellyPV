@@ -1,5 +1,4 @@
 const NodeHelper = require("node_helper");
-const axios = require("axios");
 
 module.exports = NodeHelper.create({
     start: function () {
@@ -42,122 +41,169 @@ module.exports = NodeHelper.create({
             return;
         }
 
-        console.log(`Starting sequential fetch for ${this.config.shellysPV.length} Shelly devices...`);
+        console.log(`Fetching status for ${this.config.shellysPV.length} Shelly devices...`);
 
         try {
-            // Sequential statt parallel - nacheinander abfragen
-            for (const shellyPV of this.config.shellysPV) {
-                let retryCount = 0;
-                const maxRetries = 1; // Maximal 1 Retry bei Rate-Limit
-                
-                while (retryCount <= maxRetries) {
-                    try {
-                        console.log(`Fetching status for ${shellyPV.name} (ID: ${shellyPV.id})...`);
-                        
-                        const response = await axios.post(
-                            `${this.config.serverUri}/device/status`,
-                            `id=${shellyPV.id}&auth_key=${this.config.authKey}`,
-                            {
-                                timeout: 10000 // 10 second timeout
-                            }
-                        );
+            // Mehrere Einträge dürfen dieselbe ID nutzen (verschiedene Kanäle)
+            const normalizeId = id => String(id).toLowerCase();
+            const ids = [
+                ...new Set(this.config.shellysPV.map(s => normalizeId(s.id)))
+            ];
+            const states = new Map();
+            const batchSize = 10; // Maximum der Shelly API pro Anfrage
 
-                        const data = response.data?.data?.device_status;
-
-                        if (data) {
-                            let isOn = false;
-                            let power = null;
-
-                            // Check for Gen 1/2 structure (relay-based devices)
-                            if (data.relays) {
-                                const channel = parseInt(shellyPV.ch || 0, 10);
-                                isOn = data.relays[channel]?.ison || false;
-                                power = data.meters?.[channel]?.power || null;
-                            }
-                            // Check for Gen 3 structure (pm1:0 devices)
-                            else if (data["pm1:0"]) {
-                                isOn = true; // Assume true if data exists for the device
-                                power = data["pm1:0"].apower; // Use 'apower' from pm1:0
-                            }
-                            // Check for "switch:0" structure
-                            else if (data["switch:0"]) {
-                                isOn = data["switch:0"].output; // Use 'output' for on/off status
-                                power = data["switch:0"].apower; // Use 'apower' for power
-                            }
-                            // Check for RGB Shelly structure (lights array)
-                            else if (data.lights) {
-                                const light = data.lights[0]; // Assume single channel for RGB device
-                                isOn = light?.ison || false;
-                                power = data.meters ? data.meters[0].power : null;
-                            }
-                            // Check for "em:0" structure EM3 Pro
-                            else if (data["em:0"]) {
-                                isOn = true; // Use just true for on/off status
-                                power = data["em:0"].total_act_power; // Use 'total_act_power' for power
-                            }
-
-                            results.push({
-                                name: shellyPV.name,
-                                isOn: isOn,
-                                power: power !== undefined ? power : null,
-                                statusClass: isOn ? 'on' : 'off', // Dynamically set status class
-                            });
-                            
-                            console.log(`✓ Successfully fetched ${shellyPV.name}: ${power !== null ? power + 'W' : 'No power data'}, Status: ${isOn ? 'ON' : 'OFF'}`);
-                        } else {
-                            console.warn(`✗ No device status data received for ${shellyPV.name}`);
-                            results.push({
-                                name: shellyPV.name,
-                                isOn: false,
-                                power: null,
-                                statusClass: 'off', // Default to off if no data found
-                            });
-                        }
-                        
-                        break; // Erfolg - aus der while-Schleife ausbrechen
-                        
-                    } catch (error) {
-                        if (error.response?.status === 429 && retryCount < maxRetries) {
-                            console.error(`✗ Rate limit hit for ${shellyPV.name}: Too Many Requests (Retry ${retryCount + 1}/${maxRetries})`);
-                            
-                            // Längeres Delay und dann Retry
-                            console.log("Waiting 11 seconds before retry...");
-                            await new Promise(resolve => setTimeout(resolve, 11000));
-                            retryCount++;
-                            continue; // Nochmal versuchen
-                        } else {
-                            // Endgültiger Fehler oder andere Fehler
-                            if (error.response?.status === 429) {
-                                console.error(`✗ Rate limit hit for ${shellyPV.name} - no more retries`);
-                            } else {
-                                console.error(`✗ Error fetching status for ${shellyPV.name}:`, error.message);
-                            }
-                            
-                            results.push({
-                                name: shellyPV.name,
-                                isOn: false,
-                                power: null,
-                                statusClass: 'off', // Default to off on error
-                            });
-                            break; // Aus der while-Schleife ausbrechen
-                        }
-                    }
-                }
-                
-                // Normales Delay zwischen den Anfragen (nur wenn nicht das letzte Gerät)
-                if (this.config.shellysPV.indexOf(shellyPV) < this.config.shellysPV.length - 1) {
-                    console.log("Waiting 3 seconds before next device...");
+            for (let i = 0; i < ids.length; i += batchSize) {
+                if (i > 0) {
                     await new Promise(resolve => setTimeout(resolve, 3000));
                 }
+                const devices = await this.fetchShellyBatch(ids.slice(i, i + batchSize));
+                devices.forEach(d => states.set(normalizeId(d.id), d));
+            }
+
+            for (const shellyPV of this.config.shellysPV) {
+                const device = states.get(normalizeId(shellyPV.id));
+                let isOn = false;
+                let power = null;
+
+                if (device?.online && device.status) {
+                    ({ isOn, power } = this.parseStatus(device.status, shellyPV.ch));
+                    console.log(`✓ Successfully fetched ${shellyPV.name}: ${power !== null ? power + 'W' : 'No power data'}, Status: ${isOn ? 'ON' : 'OFF'}`);
+                } else {
+                    const reason = !device
+                        ? "no data received"
+                        : !device.online
+                            ? "device is offline"
+                            : "no status data";
+                    console.warn(`✗ ${shellyPV.name}: ${reason}`);
+                }
+
+                results.push({
+                    name: shellyPV.name,
+                    isOn: isOn,
+                    power: power,
+                    statusClass: isOn ? 'on' : 'off', // Dynamically set status class
+                });
             }
 
             console.log(`✅ Completed fetching all ${results.length} devices. Sending update...`);
             this.sendSocketNotification("SHELLYPV_STATUS_UPDATE", results);
-            
+
         } catch (error) {
             console.error("Unexpected error in fetchShellyPVStatus:", error);
         } finally {
             this.isFetching = false; // Lock immer freigeben
         }
+    },
+
+    fetchShellyBatch: async function (ids) {
+        const maxRetries = 1;
+
+        for (let retryCount = 0; ; retryCount++) {
+            try {
+                return await this.requestShellyStates(
+                    this.config.serverUri,
+                    this.config.authKey,
+                    ids
+                );
+            } catch (error) {
+                if (error.rateLimit && retryCount < maxRetries) {
+                    console.error(
+                        "✗ Rate limit hit, waiting 11 seconds before retry..."
+                    );
+                    await new Promise(r => setTimeout(r, 11000));
+                    continue;
+                }
+
+                console.error(
+                    "✗ Error fetching Shelly status:",
+                    error.message || error
+                );
+                return [];
+            }
+        }
+    },
+
+    // Shelly Cloud Control API v2: liest den Status von bis zu 10 Geräten
+    // https://shelly-api-docs.shelly.cloud/cloud-control-api/communication-v2
+    requestShellyStates: async function (serverUri, authKey, ids) {
+        const controller = new AbortController();
+        const timeout = setTimeout(() => controller.abort(), 10000);
+
+        try {
+            const response = await fetch(
+                `${serverUri.replace(/\/+$/, "")}/v2/devices/api/get?auth_key=${encodeURIComponent(authKey)}`,
+                {
+                    method: "POST",
+                    headers: { "Content-Type": "application/json" },
+                    body: JSON.stringify({
+                        ids,
+                        select: ["status"],
+                        pick: {
+                            status: ["relays", "meters", "lights", "switch:0", "pm1:0", "em:0"]
+                        }
+                    }),
+                    signal: controller.signal
+                }
+            );
+
+            const text = await response.text();
+
+            if (!response.ok) {
+                const error = new Error(
+                    `HTTP error ${response.status}: ${text.slice(0, 200)}`
+                );
+                // Shelly meldet zu viele Anfragen als 429 oder als 401 "max_req"
+                error.rateLimit =
+                    response.status === 429 || text.includes("max_req");
+                throw error;
+            }
+
+            const devices = JSON.parse(text);
+            if (!Array.isArray(devices)) {
+                throw new Error("Unexpected response from Shelly Cloud");
+            }
+            return devices;
+        } catch (error) {
+            if (error.name === "AbortError") {
+                throw new Error("Request timed out");
+            }
+            throw error;
+        } finally {
+            clearTimeout(timeout);
+        }
+    },
+
+    parseStatus: function (data, ch) {
+        let isOn = false;
+        let power = null;
+
+        // Relay-based devices (Gen 1)
+        if (data.relays) {
+            const channel = parseInt(ch || 0, 10);
+            isOn = data.relays[channel]?.ison || false;
+            power = data.meters?.[channel]?.power;
+        }
+        // pm1:0 devices (e.g. PM Mini Gen 3)
+        else if (data["pm1:0"]) {
+            isOn = true; // Assume true if data exists for the device
+            power = data["pm1:0"].apower;
+        }
+        // switch:0 devices (Plus/Pro/Gen 3 relays and plugs)
+        else if (data["switch:0"]) {
+            isOn = data["switch:0"].output || false;
+            power = data["switch:0"].apower;
+        }
+        // RGB devices (lights array)
+        else if (data.lights) {
+            isOn = data.lights[0]?.ison || false; // Assume single channel
+            power = data.meters?.[0]?.power;
+        }
+        // em:0 devices (Pro 3EM)
+        else if (data["em:0"]) {
+            isOn = true;
+            power = data["em:0"].total_act_power;
+        }
+
+        return { isOn, power: power ?? null };
     },
 });
