@@ -89,14 +89,19 @@ module.exports = NodeHelper.create({
             this.sendSocketNotification("SHELLYPV_STATUS_UPDATE", results);
 
         } catch (error) {
-            console.error("Unexpected error in fetchShellyPVStatus:", error);
+            if (error.rateLimit) {
+                // Kein Update senden: die Anzeige behält die letzten Werte
+                console.error("✗ Rate limit hit - no more retries, keeping previous values");
+            } else {
+                console.error("Unexpected error in fetchShellyPVStatus:", error);
+            }
         } finally {
             this.isFetching = false; // Lock immer freigeben
         }
     },
 
     fetchShellyBatch: async function (ids) {
-        const maxRetries = 1;
+        const maxRetries = 4;
 
         for (let retryCount = 0; ; retryCount++) {
             try {
@@ -107,12 +112,16 @@ module.exports = NodeHelper.create({
                 );
             } catch (error) {
                 if (error.rateLimit && retryCount < maxRetries) {
-                    console.error(
-                        "✗ Rate limit hit, waiting 11 seconds before retry..."
+                    // Zufällige Wartezeit, damit Module mit demselben Key
+                    // nicht immer wieder gleichzeitig anfragen
+                    const wait = (2000 + Math.random() * 3000) * (retryCount + 1);
+                    console.log(
+                        `Rate limit hit, retry ${retryCount + 1}/${maxRetries} in ${(wait / 1000).toFixed(1)} seconds...`
                     );
-                    await new Promise(r => setTimeout(r, 11000));
+                    await new Promise(r => setTimeout(r, wait));
                     continue;
                 }
+                if (error.rateLimit) throw error;
 
                 console.error(
                     "✗ Error fetching Shelly status:",
